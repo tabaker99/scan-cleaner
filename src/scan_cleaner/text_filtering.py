@@ -5,7 +5,6 @@ solely to decide which pixels to KEEP, never to fill line or paragraph boxes.
 """
 import cv2
 import numpy as np
-from scipy.ndimage import gaussian_filter1d
 
 
 def glyph_candidates(binary):
@@ -271,7 +270,6 @@ def height_based_horizontal_neighbors(gray, binary, min_neighbors=2,
     # the expansion stage, even when several seeds discover the same group.
     seed_order = np.argsort(-areas, kind='stable')
     expanded = np.zeros(len(ids), dtype=bool)
-    from collections import deque
 
     def grow_group(start):
         """Accept and traverse an entire geometrically connected text group.

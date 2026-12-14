@@ -18,26 +18,27 @@ Examples
 --------
 Split an ordinary upright book-scanning PDF::
 
-    python split_book_spreads.py spreads.pdf pages.pdf
+    python -m scan_cleaner.split_book_spreads spreads.pdf pages.pdf
 
 Remove 1 mm of shadow from each side of the crease::
 
-    python split_book_spreads.py spreads.pdf pages.pdf --gutter-mm 1
+    python -m scan_cleaner.split_book_spreads in.pdf out.pdf --gutter-mm 1
 
 Show estimates without producing an output file::
 
-    python split_book_spreads.py spreads.pdf pages.pdf --dry-run
+    python -m scan_cleaner.split_book_spreads spreads.pdf pages.pdf --dry-run
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-from .deferred_gutter import trace_gutter_shadow
 from pathlib import Path
 
 import fitz
 import numpy as np
+
+from .deferred_gutter import trace_gutter_shadow
 
 
 def smooth_1d(values: np.ndarray, sigma: float) -> np.ndarray:

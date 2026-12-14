@@ -2,7 +2,7 @@
 """Straighten, crop and locally normalize scanned PDF pages.
 
 Requires: pip install pymupdf opencv-python numpy scipy
-Example: python clean_scanned_pdf.py input.pdf output.pdf --dpi 320 --output-dpi 200
+Example: python -m scan_cleaner.clean_scanned_pdf input.pdf output.pdf
 All output pages are 5.5 x 8.5 inches. Pages with similar central-region
 character sizes share a document-wide crop frame to avoid artifact-induced
 zoom differences. Unusual layouts are handled conservatively.
@@ -10,12 +10,9 @@ zoom differences. Unusual layouts are handled conservatively.
 Pure image processing: no OCR, no cloud service. Output is an image-only PDF.
 """
 # Standard-library modules: CLI parsing, PDF/image geometry, diagnostics, and paths.
-import argparse
 import json
-from .deferred_gutter import apply_deferred_gutter
 import math
 import sys
-from pathlib import Path
 
 # OpenCV supplies raster transformations and connected-component statistics.
 # PyMuPDF (fitz) renders input PDF pages and assembles the output document.
@@ -24,9 +21,18 @@ import cv2
 import fitz
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
-from scipy.ndimage import median_filter
-from .image_enhancement import (normalize_local, enhance_grayscale,
-                               text_contrast_mask, line_contrast_mask, encode_grayscale_jpeg, grid_cell_pixels)
+
+from ._cleaner_options import _cleaner_parser, _validate_cleaner_options
+from .deferred_gutter import apply_deferred_gutter
+from .image_enhancement import (
+    encode_grayscale_jpeg,
+    enhance_grayscale,
+    grid_cell_pixels,
+    line_contrast_mask,
+    normalize_local,
+)
+from .remove_slanted_edge_artifacts import remove_slanted_edge_artifacts
+from .remove_vertical_scan_artifacts import remove_vertical_edge_artifacts
 
 
 def foreground(gray):
@@ -1151,7 +1157,7 @@ def process_page(rgb, dpi, max_skew, margin_mm, tile, crop, text_detector="strok
 
 
 
-def main():
+def main() -> None:
     """Run the two-pass command-line PDF cleanup pipeline.
 
     The first pass rasterizes and analyzes selected pages without committing
@@ -1169,67 +1175,9 @@ def main():
     The PDF is rasterized. Existing searchable text layers and vector
     elements are not carried over to the output.
     """
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('input', type=Path)
-    ap.add_argument('output', type=Path)
-    ap.add_argument('--dpi', type=int, default=320,
-                    help='output raster resolution in DPI (default: 320; avoids reducing common high-resolution scans)')
-    ap.add_argument('--output-dpi', type=int, default=200,
-                    help='final embedded-image DPI after processing (default: 200; set to 320 to preserve processing resolution)')
-    ap.add_argument('--max-skew', type=float, default=8.0)
-    ap.add_argument('--margin-mm', type=float, default=7.0)
-    ap.add_argument('--tile-ems', type=float, default=4.0,
-                    help='local white calibration cell side in document glyph heights (default: 4; clamped to 2%% of shortest and 20%% of longest image dimension)')
-    ap.add_argument('--pages', default=None, help='page range, e.g. 1-3 or 2,4,6')
-    ap.add_argument('--gutter-geometry', type=Path, default=None,
-                    help='splitter JSON sidecar (autodetected beside input by default)')
-    ap.add_argument('--require-gutter-geometry', action='store_true',
-                    help='fail rather than silently skip deferred gutter removal when the sidecar is missing')
-    ap.add_argument('--no-crop', action='store_true', help='keep whole page after straightening')
-    ap.add_argument('--font-tolerance', type=float, default=.08,
-                    help='normalize text-rich pages whose estimated glyph size differs at most this fraction from the document reference (default: 0.15)')
-    ap.add_argument('--no-font-match', action='store_true', help='disable font-size matching')
-    ap.add_argument('--no-shared-crop', action='store_true',help='disable document-wide common crop frame')
-    ap.add_argument('--remove-vertical-artifacts', action='store_true',
-                    help='remove persistent vertical edge/spine shadows outside detected text')
-    ap.add_argument('--remove-slanted-edge-artifacts', action='store_true',
-                    help='trace slanted edge/spine shadows, whiten toward page edges while protecting text')
-    ap.add_argument('--jpeg-quality', type=int, default=72,
-                    help='grayscale JPEG quality 1-100 (default: 72; smaller PDF than PNG)')
-    ap.add_argument('--text-feather-fonts', type=float, default=0.4,
-                    help='Gaussian feather sigma in units of average output glyph height (default: 0.4)')
-    ap.add_argument('--text-black-cutoff', type=float, default=0.6,
-                    help='normalized black cutoff in text (default: 0.6)')
-    ap.add_argument('--text-detector', choices=['legacy','strict','adaptive','sauvola','background','stroke-core'],
-                    default='stroke-core',help='raw pixel detector used for text-line proposals')
-    ap.add_argument('--text-filter', choices=['off','neighbors','baseline','combined','tuned-baseline','tuned-neighbors','height-neighbors','height-neighbors-rescue'],
-                    default='height-neighbors', help='spatial pixel filter before text-line grouping')
-    ap.add_argument('--no-text-contrast', dest='text_contrast', action='store_false',
-                    help='disable default text-aware contrast masking')
-    ap.set_defaults(text_contrast=True)
-    ap.add_argument('--text-white-cutoff', type=float, default=0.3,
-                    help='normalized white cutoff in text (default: 0.3)')
-    ap.add_argument('--white-cutoff', type=float, default=0.2,
-                    help='normalized white cutoff outside text (default: 0.2)')
-    ap.add_argument('--black-cutoff', type=float, default=1.0,
-                    help='normalized black cutoff outside text (default: 1)')
-    args = ap.parse_args()
-    if args.dpi < 1: ap.error('--dpi must be positive')
-    if not 1 <= args.output_dpi <= args.dpi:
-        ap.error('--output-dpi must be between 1 and --dpi (final stage only downsamples)')
-    if args.text_feather_fonts < 0 or not math.isfinite(args.text_feather_fonts): ap.error('--text-feather-fonts must be nonnegative and finite')
-    if not math.isfinite(args.tile_ems) or args.tile_ems <= 0: ap.error('--tile-ems must be positive and finite')
-    if not 1 <= args.jpeg_quality <= 100: ap.error('--jpeg-quality must be 1..100')
-    for name in ('white_cutoff', 'black_cutoff', 'text_white_cutoff', 'text_black_cutoff'):
-        value = getattr(args, name)
-        if not math.isfinite(value) or not 0 <= value <= 1:
-            ap.error('--' + name.replace('_', '-') + ' must be in [0,1]')
-    if args.black_cutoff < args.white_cutoff:
-        ap.error('--black-cutoff must be >= --white-cutoff')
-    if args.text_black_cutoff < args.text_white_cutoff:
-        ap.error('--text-black-cutoff must be >= --text-white-cutoff')
-    if args.input.resolve() == args.output.resolve():
-        ap.error('Input and output must differ')
+    parser = _cleaner_parser(__doc__)
+    args = parser.parse_args()
+    _validate_cleaner_options(parser, args)
     source = fitz.open(args.input)
     gutter_sidecar=args.gutter_geometry or args.input.with_suffix('.gutter.json')
     gutter_records={}
@@ -1253,7 +1201,7 @@ def main():
             else:
                 indices.append(int(term)-1)
         if any(i < 0 or i >= len(source) for i in indices):
-            ap.error('page number out of range')
+            parser.error('page number out of range')
     else:
         indices = list(range(len(source)))
     # PASS 1: gather independent geometry/scale evidence from each original
@@ -1326,17 +1274,17 @@ def main():
     for row in processed:
         i=row['index']
         angle=row['angle'];confidence=row['confidence'];measure=row['glyph']
-        ratio = measure/target if (measure is not None and target is not None) else None
         match = (not args.no_font_match and row.get('scale_eligible',False))
         factor = row.get('scale_factor',1.0) if match else 1.0
         mode='native'; coverage=1.
         if frame is not None and match:
-            result,rect,coverage,fallback=document_crop(
-                row['image'],row['bbox'],row['lines'],frame,factor,pad=round(args.dpi*.10))
+            _, rect, coverage, fallback = document_crop(
+                row['image'], row['bbox'], row['lines'], frame, factor,
+                pad=round(args.dpi * 0.10),
+            )
             mode='safety-expand' if fallback else 'shared'
         else:
-            x0,y0,x1,y1=row['bbox'];result=row['image'][y0:y1,x0:x1]
-            rect=row['bbox']
+            rect = row['bbox']
         # Sparse title pages are particularly vulnerable to false-negative line
         # detections. Keep the full scan on these pages instead of interpreting
         # one missing wide heading as a safe reason to crop through its letters.
@@ -1344,7 +1292,6 @@ def main():
         if mode == 'native' and len(row['lines']) < 18:
             hh, ww = row['image'].shape[:2]
             rect = (0, 0, ww, hh)
-            result = row['image']
             mode = 'sparse-full-page'
         # This expansion happens *after* the shared-crop safety test, so every
         # crop—including per-page fallbacks—receives the same extra whitespace.
@@ -1377,25 +1324,25 @@ def main():
         # boundary seen in the previous version of page 4.
         # Do not white-out horizontal strips inside a crop. The continuous
         # paper-background correction below handles those areas instead.
-        if args.remove_vertical_artifacts and mode != 'sparse-full-page':
-            # Kept in an independent module so the established crop/contrast
-            # algorithm remains unchanged and this option can be disabled.
-            from .remove_vertical_scan_artifacts import remove_vertical_edge_artifacts
-            crop_lines = [(max(0, a-x0), max(0, b-y0),
-                           min(x1-x0, c-x0), min(y1-y0, d-y0), count)
-                          for a,b,c,d,count in row['lines']
-                          if c > x0 and a < x1 and d > y0 and b < y1]
-            result = remove_vertical_edge_artifacts(result, text_lines=crop_lines)
-        if args.remove_slanted_edge_artifacts:
-            # Optional independent stage: the legacy filter above remains
-            # untouched. Prefer this tracer for tapered / slanted shadows.
-            from .remove_slanted_edge_artifacts import remove_slanted_edge_artifacts
-            if not args.remove_vertical_artifacts:
-                crop_lines = [(max(0, a-x0), max(0, b-y0),
-                               min(x1-x0, c-x0), min(y1-y0, d-y0), count)
-                              for a,b,c,d,count in row['lines']
-                              if c > x0 and a < x1 and d > y0 and b < y1]
-            result = remove_slanted_edge_artifacts(result, text_lines=crop_lines)
+        remove_vertical = (
+            args.remove_vertical_artifacts and mode != 'sparse-full-page'
+        )
+        if remove_vertical or args.remove_slanted_edge_artifacts:
+            # Both filters protect the same text boxes in crop coordinates.
+            crop_lines = [
+                (max(0, a - x0), max(0, b - y0),
+                 min(x1 - x0, c - x0), min(y1 - y0, d - y0), count)
+                for a, b, c, d, count in row['lines']
+                if c > x0 and a < x1 and d > y0 and b < y1
+            ]
+            if remove_vertical:
+                result = remove_vertical_edge_artifacts(
+                    result, text_lines=crop_lines,
+                )
+            if args.remove_slanted_edge_artifacts:
+                result = remove_slanted_edge_artifacts(
+                    result, text_lines=crop_lines,
+                )
         # Document-wide glyph scale was computed before enhancement in pass one.
         # Convert from source page to crop raster units (both use source DPI).
         grid_pixels = grid_cell_pixels(result.shape, target or measure or 24.0, args.tile_ems)
